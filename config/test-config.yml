@@ -57,7 +57,7 @@ reporting:
     summary: true
     percentiles: true
     test-duration: true
-    dump-csv: ${TAURUS_ARTIFACTS_DIR}/final-stats.csv
+    # dump-csv: ${TAURUS_ARTIFACTS_DIR}/final-stats.csv
   - module: passfail
     criteria:
       # a failed criterion = failed test = the column is NOT marked complete
