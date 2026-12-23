@@ -1,8 +1,8 @@
 {
   "application": "performance-test",
-  "next_column": "D",
-  "completed_runs": 3,
-  "last_completed_column": "C",
+  "next_column": "A",
+  "completed_runs": 4,
+  "last_completed_column": "D",
   "history": [
     {
       "test": "TEST-02",
@@ -19,6 +19,14 @@
       "build": "",
       "run_id": "51457851867",
       "completed_at": "2026-12-23T23:03:15Z"
+    },
+    {
+      "test": "TEST-04",
+      "column": "D",
+      "report": "performance-test_TEST-04_D",
+      "build": "",
+      "run_id": "51460429134",
+      "completed_at": "2026-12-23T23:19:31Z"
     }
   ]
 }
