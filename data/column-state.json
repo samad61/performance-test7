@@ -1,7 +1,7 @@
 {
   "application": "performance-test",
-  "next_column": null,
-  "completed_runs": 0,
-  "last_completed_column": null,
+  "next_column": "B",
+  "completed_runs": 1,
+  "last_completed_column": "A",
   "history": []
 }
