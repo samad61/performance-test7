@@ -1,0 +1,264 @@
+name: Performance Test Orchestrator
+run-name: performance-test (${{ inputs.provisioning }}${{ inputs.column != '' && format(', column {0}', inputs.column) || '' }}) by @${{ github.actor }}
+
+# Application "performance-test": one JMeter test plan, one master.csv with a column of
+# usernames per run, rotating A -> B -> C -> D -> A ...
+#
+#   1. scripts/select-column.py   reads data/column-state.json, selects the column under
+#                                 test and writes data/selected_users.csv (no state change)
+#   2. Taurus                     runs jmeter/performance-test.jmx with config/test-config.yml,
+#                                 on BlazeMeter engines (cloud) or on this runner (local),
+#                                 report <application>_TEST-NN_<column>
+#   3. scripts/complete-column.py ONLY if the test succeeded: marks the column complete,
+#                                 sets the next column, and data/column-state.json is committed
+#
+# A failed or cancelled test does not advance the rotation: the next run tests the same column.
+# The concurrency group below lets only one run at a time select a column.
+
+on:
+  workflow_dispatch:
+    inputs:
+      provisioning:
+        description: 'cloud = BlazeMeter engines; local = this GitHub runner (reports to BlazeMeter)'
+        type: choice
+        required: true
+        default: 'cloud'
+        options:
+          - 'cloud'
+          - 'local'
+      column:
+        description: 'Optional: test this column once (e.g. B). Empty = rotation. A chosen column leaves the rotation unchanged.'
+        type: string
+        required: false
+      build_no:
+        description: 'Optional build number (recorded in column-state.json)'
+        type: string
+        required: false
+
+# One run at a time per branch: a second run waits, then selects the column the first one
+# left (never the same column at the same time). GitHub keeps one waiting run; starting a
+# third replaces the waiting one, which has not selected anything yet.
+concurrency:
+  group: performance-test-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # commit data/column-state.json
+
+env:
+  BZT_VERSION: '1.17.4'
+
+jobs:
+  performance-test:
+    name: performance-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      PROVISIONING: ${{ inputs.provisioning }}
+      FORCED_COLUMN: ${{ inputs.column }}
+      BUILD: ${{ inputs.build_no }}
+      REF: ${{ github.ref_name }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Check out the latest commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # latest column-state.json, even if this run waited
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java (local runs only)
+        if: inputs.provisioning == 'local'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache JMeter (local runs only)
+        if: inputs.provisioning == 'local'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bzt
+          key: bzt-${{ runner.os }}-${{ env.BZT_VERSION }}-${{ hashFiles('config/test-config.yml') }}
+
+      - name: Install Taurus
+        run: pip install "bzt==${BZT_VERSION}"
+
+      - name: Check secrets and files
+        env:
+          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
+          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          [ -n "$BZ_ID" ] && [ -n "$BZ_SECRET" ] || { echo "::error::Add the repository secrets BLAZEMETER_API_KEY_ID and BLAZEMETER_API_KEY_SECRET"; exit 1; }
+          for f in config/test-config.yml jmeter/performance-test.jmx data/master.csv data/column-state.json scripts/select-column.py scripts/complete-column.py; do
+            [ -f "$f" ] || { echo "::error::Missing $f"; exit 1; }
+          done
+          grep -qE 'users_file|selected_users\.csv' jmeter/performance-test.jmx || \
+            echo "::warning::jmeter/performance-test.jmx does not read selected_users.csv; set its CSV Data Set Config filename to \${__P(users_file,selected_users.csv)}"
+          if grep -q 'JSR223' jmeter/performance-test.jmx; then
+            echo "::warning::jmeter/performance-test.jmx still contains JSR223 elements"
+          fi
+
+      - name: Select column
+        id: select
+        env:
+          NOTICE_COLUMN: ${{ vars.PTEST_REFILL_NOTICE_COLUMN || 'C' }}
+        run: python3 scripts/select-column.py --column "$FORCED_COLUMN" --notice-column "$NOTICE_COLUMN"
+
+      # Test data running out: the first time a cycle loads column C (repository variable
+      # PTEST_REFILL_NOTICE_COLUMN to change it), email that the columns already used
+      # (A and B) need new usernames. Sent once per cycle; never fails the run.
+      - name: Email refill notice
+        id: notice
+        if: steps.select.outputs.notice == 'true'
+        env:
+          SMTP_HOST: ${{ vars.PTEST_SMTP_HOST }}
+          SMTP_PORT: ${{ vars.PTEST_SMTP_PORT }}
+          SMTP_SECURITY: ${{ vars.PTEST_SMTP_SECURITY }}
+          SMTP_USERNAME: ${{ secrets.PTEST_SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.PTEST_SMTP_PASSWORD }}
+          MAIL_FROM: ${{ vars.PTEST_MAIL_FROM }}
+          MAIL_TO: ${{ vars.PTEST_MAIL_TO }}
+          KEY: ${{ steps.select.outputs.notice_key }}
+          COL: ${{ steps.select.outputs.column }}
+          REFILL: ${{ steps.select.outputs.refill_columns }}
+          LAST: ${{ steps.select.outputs.last_column }}
+          TEST_ID: ${{ steps.select.outputs.test_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/notify-refill.py --key "$KEY" --column "$COL" --refill "$REFILL" --last "$LAST" --test-id "$TEST_ID"
+
+      - name: Record refill notice
+        if: steps.notice.outputs.sent == 'true'
+        env:
+          COL: ${{ steps.select.outputs.column }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/column-state.json
+          git diff --cached --quiet && exit 0
+          git commit -m "performance-test: refill notice sent (column $COL loaded, run $RUN_ID) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin "$REF" && git push origin "HEAD:$REF"; then exit 0; fi
+            git rebase --abort 2>/dev/null || true
+            sleep 5
+          done
+          echo "::warning::Could not record the refill notice; it may be sent again on the next run that loads column $COL."
+
+      - name: Write run-time Taurus config (secrets, not committed)
+        env:
+          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
+          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
+          REPORT: ${{ steps.select.outputs.report_name }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY' > "$RUNNER_TEMP/runtime.yml"
+          import json, os
+          token = f'{os.environ["BZ_ID"]}:{os.environ["BZ_SECRET"]}'
+          report = os.environ["REPORT"]
+          ws = os.environ["GITHUB_WORKSPACE"]
+          if os.environ["PROVISIONING"] == "cloud":
+              # BlazeMeter engines: the uploaded selected_users.csv sits next to the test plan,
+              # so the .jmx default file name is used (no users_file property).
+              cfg = {"provisioning": "cloud",
+                     "modules": {"cloud": {"token": token, "report-name": report}}}
+          else:
+              cfg = {"provisioning": "local",
+                     "settings": {"artifacts-dir": os.path.join(ws, "artifacts")},
+                     "modules": {"blazemeter": {"token": token, "report-name": report},
+                                 "jmeter": {"properties": {
+                                     "users_file": os.path.join(ws, "data", "selected_users.csv")}}},
+                     "reporting": [{"module": "blazemeter"},
+                                   # local only: final statistics as a CSV file (uploaded as an artifact)
+                                   {"module": "final-stats", "summary": False, "percentiles": False,
+                                    "test-duration": False,
+                                    "dump-csv": os.path.join(ws, "artifacts", "final-stats.csv")}]}
+          print(json.dumps(cfg, indent=2))   # JSON is valid YAML
+          PY
+
+      - name: Run performance test
+        id: test
+        env:
+          REPORT: ${{ steps.select.outputs.report_name }}
+          COL: ${{ steps.select.outputs.column }}
+        run: |
+          set -euo pipefail
+          echo "Running $REPORT ($PROVISIONING) with column $COL"
+          bzt config/test-config.yml "$RUNNER_TEMP/runtime.yml" 2>&1 | tee "$RUNNER_TEMP/bzt-console.log"
+
+      - name: Remove run-time config
+        if: always()
+        run: rm -f "$RUNNER_TEMP/runtime.yml"
+
+      # Only a successful performance test of the rotation's column marks it complete.
+      # (A column chosen by hand in the Run form leaves the rotation unchanged.)
+      - name: Mark column complete and select the next one
+        id: complete
+        if: steps.test.outcome == 'success' && steps.select.outputs.forced == 'false'
+        env:
+          COL: ${{ steps.select.outputs.column }}
+          REPORT: ${{ steps.select.outputs.report_name }}
+        run: python3 scripts/complete-column.py --column "$COL" --run-id "$RUN_ID" --build "$BUILD" --report-name "$REPORT"
+
+      - name: Commit column-state.json
+        if: steps.complete.outcome == 'success'
+        env:
+          COL: ${{ steps.select.outputs.column }}
+          NEXT: ${{ steps.complete.outputs.next_column }}
+          TEST_ID: ${{ steps.select.outputs.test_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/column-state.json
+          git diff --cached --quiet && { echo "Nothing to commit."; exit 0; }
+          git commit -m "performance-test: $TEST_ID column $COL complete, next column $NEXT (run $RUN_ID) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin "$REF" && git push origin "HEAD:$REF"; then exit 0; fi
+            git rebase --abort 2>/dev/null || true
+            echo "Push attempt $attempt failed, retrying"
+            sleep 5
+          done
+          echo "::error::Could not push data/column-state.json to $REF. If the branch is protected, allow github-actions[bot] to push."
+          exit 1
+
+      - name: Upload test results (local runs)
+        if: ${{ !cancelled() && inputs.provisioning == 'local' && steps.select.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ steps.select.outputs.report_name }}
+          # allow-list: Taurus also writes config and property files that hold secrets
+          path: |
+            artifacts/*.jtl
+            artifacts/jmeter.log
+            artifacts/final-stats.csv
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summary
+        if: ${{ !cancelled() && steps.select.outcome == 'success' }}
+        env:
+          COL: ${{ steps.select.outputs.column }}
+          ROWS: ${{ steps.select.outputs.rows }}
+          REPORT: ${{ steps.select.outputs.report_name }}
+          RESULT: ${{ steps.test.outcome }}
+          NEXT: ${{ steps.complete.outputs.next_column }}
+          FORCED: ${{ steps.select.outputs.forced }}
+        run: |
+          {
+            echo "### $REPORT"
+            echo "- Column **$COL** ($ROWS usernames), provisioning **$PROVISIONING**, test result **$RESULT**"
+            if [ "$FORCED" = "true" ]; then
+              echo "- Column $COL was chosen by hand: the rotation is unchanged"
+            elif [ "$RESULT" = "success" ] && [ -n "$NEXT" ]; then
+              echo "- Column $COL marked complete. Next run: column **$NEXT**"
+            else
+              echo "- Column $COL **not** marked complete: the next run tests column **$COL** again"
+            fi
+            link=$(grep -oE 'https://a\.blazemeter\.com/app/[^ ]+' "$RUNNER_TEMP/bzt-console.log" 2>/dev/null | tail -1 || true)
+            [ -n "$link" ] && echo "- BlazeMeter report: $link"
+          } >> "$GITHUB_STEP_SUMMARY"
