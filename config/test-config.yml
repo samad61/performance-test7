@@ -1,1 +1,68 @@
-test-config.yml 
+---
+# Taurus (bzt) configuration for the application "performance-test".
+# Run by .github/workflows/orchestrator.yml from the repository root, so paths are relative
+# to the root. The workflow adds at run time (never committed): the BlazeMeter API key,
+# the report name <application>_TEST-NN_<column>, and where JMeter finds
+# data/selected_users.csv.
+#
+# provisioning (chosen in the Run workflow form):
+#   cloud  -> the test runs on BlazeMeter engines (settings under modules.cloud and
+#             execution.locations); data/selected_users.csv is uploaded to every engine
+#   local  -> the test runs on the GitHub runner and reports to BlazeMeter
+
+execution:
+  - executor: jmeter
+    scenario: performance-test
+    concurrency: 3            # virtual users; each column needs at least this many usernames
+    ramp-up: 1m
+    hold-for: 15m
+    # cloud only: engines per BlazeMeter location (ids: run Taurus with
+    # -o modules.cloud.dump-locations=true). Each engine reads its own copy of
+    # selected_users.csv with its own counter.
+    locations:
+      us-east4-a: 1
+    # cloud only: extra files uploaded to every engine
+    files:
+      - data/selected_users.csv
+
+scenarios:
+  performance-test:
+    script: jmeter/performance-test.jmx
+
+settings:
+  artifacts-dir: artifacts
+  check-updates: false
+
+modules:
+  console:
+    disable: true             # no full-screen dashboard in CI logs
+  jmeter:
+    version: 5.6.3            # match the JMeter version the .jmx was saved with
+    properties:               # read in the .jmx with ${__P(name,default)}
+      protocol: https
+      host: example.com       # <-- application host
+  cloud:                      # provisioning: cloud
+    test: performance-test
+    project: 1234567          # <-- BlazeMeter project ID (number, no quotes)
+    # workspace: 222222       # optional: workspace ID, when the key sees several
+    report-name: performance-test   # replaced per run by the workflow
+  blazemeter:                 # provisioning: local (reports to BlazeMeter)
+    test: performance-test
+    project: 1234567          # <-- same project ID
+    report-name: performance-test   # replaced per run by the workflow
+    public-report: false
+
+reporting:
+  - module: final-stats
+    summary: true
+    percentiles: true
+    test-duration: true
+    dump-csv: ${TAURUS_ARTIFACTS_DIR}/final-stats.csv
+  - module: passfail
+    criteria:
+      # a failed criterion = failed test = the column is NOT marked complete
+      - p90>8000ms, continue as failed
+      - fail>1%, continue as failed
+      # per transaction (names from performance-test.jmx):
+      # - p90 of TEST_02_Login>8000ms, continue as failed
+
