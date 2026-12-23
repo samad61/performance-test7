@@ -43,12 +43,12 @@ modules:
       host: example.com       # <-- application host
   cloud:                      # provisioning: cloud
     test: performance-test
-    project: 1234567          # <-- BlazeMeter project ID (number, no quotes)
+    project: 2620955          # <-- BlazeMeter project ID (number, no quotes)
     # workspace: 222222       # optional: workspace ID, when the key sees several
     report-name: performance-test   # replaced per run by the workflow
   blazemeter:                 # provisioning: local (reports to BlazeMeter)
     test: performance-test
-    project: 1234567          # <-- same project ID
+    project: 2620955          # <-- same project ID
     report-name: performance-test   # replaced per run by the workflow
     public-report: false
 
